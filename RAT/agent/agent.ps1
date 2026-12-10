@@ -155,6 +155,55 @@ $infos = @{
 
 $json = $infos | ConvertTo-Json
 
+function Invoke-IsolatedCommand {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Command,
+
+        [int]$TimeoutSeconds = 300
+    )
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+
+    $psi.FileName = "powershell.exe"
+    $psi.Arguments = "-NoProfile -NonInteractive -Command -"
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $psi
+
+    try {
+        $null = $process.Start()
+
+        $outputTask = $process.StandardOutput.ReadToEndAsync()
+        $errorTask = $process.StandardError.ReadToEndAsync()
+
+        $process.StandardInput.WriteLine($Command)
+        $process.StandardInput.Close()
+
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            $process.Kill()
+            throw "Timeout : la commande a dépassé $TimeoutSeconds secondes."
+        }
+
+        $output = $outputTask.Result
+        $errorOutput = $errorTask.Result
+
+        return [PSCustomObject]@{
+            Output   = $output
+            Error    = $errorOutput
+            ExitCode = $process.ExitCode
+        }
+    }
+    finally {
+        $process.Dispose()
+    }
+}
+
 while ($true) {
     try {
         $ws = New-Object System.Net.WebSockets.ClientWebSocket
@@ -260,11 +309,44 @@ public class DPI {
                     }
 
                 } catch {
-                    $output = Invoke-Expression $message
-                    $outputString = $output | Out-String
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes($outputString)
-                    $segment_out = [System.ArraySegment[byte]]::new($bytes)
-                    $ws.SendAsync($segment_out, [System.Net.WebSockets.WebSocketMessageType]::Text, $true, $token).Wait()
+                    
+                    try {
+                        $result = Invoke-IsolatedCommand -Command $message -TimeoutSeconds 300
+
+                        $outputString = $result.Output
+
+                        if ($result.Error) {
+                            $outputString += "`n[ERREUR]`n" + $result.Error
+                        }
+
+                        if ($result.ExitCode -ne 0) {
+                            $outputString += "`n[ExitCode: $($result.ExitCode)]"
+                        }
+
+                        $bytes = [System.Text.Encoding]::UTF8.GetBytes($outputString)
+                        $segment_out = [System.ArraySegment[byte]]::new($bytes)
+
+                        $ws.SendAsync(
+                            $segment_out,
+                            [System.Net.WebSockets.WebSocketMessageType]::Text,
+                            $true,
+                            $token
+                        ).Wait()
+                    }
+                    catch {
+                        $errorString = "Erreur d'exécution : " + $_.Exception.Message
+
+                        $bytes = [System.Text.Encoding]::UTF8.GetBytes($errorString)
+                        $segment_out = [System.ArraySegment[byte]]::new($bytes)
+
+                        $ws.SendAsync(
+                            $segment_out,
+                            [System.Net.WebSockets.WebSocketMessageType]::Text,
+                            $true,
+                            $token
+                        ).Wait()
+                    }
+
                 }
             }
         }
